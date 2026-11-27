@@ -27,8 +27,8 @@ class yolo_detector:
     def __init__(self):
         print("[onboardDetector]: yolo detector init...")
 
-        self.img_received = False
-        self.img_detected = False
+        self.latest_frame = None
+        self.last_image_stamp = None
 
 
         # init and load
@@ -45,43 +45,45 @@ class yolo_detector:
         self.bbox_pub = rospy.Publisher("yolo_detector/detected_bounding_boxes", Detection2DArray, queue_size=10)
         self.time_pub = rospy.Publisher("yolo_detector/yolo_time", std_msgs.msg.Float64, queue_size=1)
 
-        # timer
         rospy.Timer(rospy.Duration(0.033), self.detect_callback)
-        rospy.Timer(rospy.Duration(0.033), self.vis_callback)
-        rospy.Timer(rospy.Duration(0.033), self.bbox_callback)
-    
+
     def image_callback(self, msg):
-        self.img = self.br.imgmsg_to_cv2(msg, "bgr8")
-        self.img_received = True
+        image = self.br.imgmsg_to_cv2(msg, "bgr8")
+        self.latest_frame = (msg.header, image)
 
     def detect_callback(self, event):
-        startTime = rospy.Time.now()
-        if (self.img_received == True):
-            output = self.inference(self.img)
-            self.detected_img, self.detected_bboxes = self.postprocess(self.img, output)
-            self.img_detected = True
-        endTime = rospy.Time.now()
-        self.time_pub.publish((endTime-startTime).to_sec())
-        
+        frame = self.latest_frame
+        if frame is None:
+            return
+        header, image = frame
+        if header.stamp.is_zero() or (
+                self.last_image_stamp is not None and header.stamp <= self.last_image_stamp):
+            return
 
-    def vis_callback(self, event):
-        if (self.img_detected == True):
-            self.img_pub.publish(self.br.cv2_to_imgmsg(self.detected_img, "bgr8"))
+        start_time = rospy.Time.now()
+        output = self.inference(image)
+        detected_image, boxes = self.postprocess(image, output)
+        self.last_image_stamp = header.stamp
+        self.time_pub.publish((rospy.Time.now() - start_time).to_sec())
 
-    def bbox_callback(self, event):
-        if (self.img_detected == True):
-            bboxes_msg = Detection2DArray()
-            for detected_box in self.detected_bboxes:
-                if (detected_box[4] in target_classes):
-                    bbox_msg = Detection2D()
-                    bbox_msg.bbox.center.x = int(detected_box[0])
-                    bbox_msg.bbox.center.y = int(detected_box[1])
-                    bbox_msg.bbox.size_x = abs(detected_box[2] - detected_box[0]) 
-                    bbox_msg.bbox.size_y = abs(detected_box[3] - detected_box[1])
+        self.publish_boxes(header, boxes)
+        image_msg = self.br.cv2_to_imgmsg(detected_image, "bgr8")
+        image_msg.header = header
+        self.img_pub.publish(image_msg)
 
-                    bboxes_msg.detections.append(bbox_msg)
-                bboxes_msg.header.stamp = rospy.Time.now()
-            self.bbox_pub.publish(bboxes_msg)
+    def publish_boxes(self, header, boxes):
+        msg = Detection2DArray()
+        msg.header = header
+        for x1, y1, x2, y2, category in boxes:
+            if category in target_classes:
+                detection = Detection2D()
+                detection.header = header
+                detection.bbox.center.x = (x1 + x2) / 2.0
+                detection.bbox.center.y = (y1 + y2) / 2.0
+                detection.bbox.size_x = abs(x2 - x1)
+                detection.bbox.size_y = abs(y2 - y1)
+                msg.detections.append(detection)
+        self.bbox_pub.publish(msg)
 
     def inference(self, ori_img):
         # image pre-processing

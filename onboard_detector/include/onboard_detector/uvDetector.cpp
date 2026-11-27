@@ -402,8 +402,10 @@ namespace onboardDetector{
 
         for (size_t b = 0; b < this->bounding_box_U.size(); b++) {
             // 
-            x = this->bounding_box_U[b].tl().x;
-            width = this->bounding_box_U[b].width;
+            const cv::Rect& box = this->bounding_box_U[b];
+            x = std::max(0, box.x);
+            width = std::min(depth_resize.cols, box.br().x) - x;
+            if (width <= 0) continue;
 
             y_up = depth_resize.rows;
             // std::cout<<" y_up init "<<y_up<<std::endl;
@@ -417,7 +419,7 @@ namespace onboardDetector{
             // printf("bin_s, bin_l, near, far %d, %d, %f, %f\n",bin_index_small, bin_index_large, depth_in_near, depth_in_far);
 
             for (int i = x ; i < x + width; i++) { // for several middle coloums
-                for (int j = 0; j < depth_resize.rows - 1; j++) { // for each row
+                for (int j = 0; j + num_check < depth_resize.rows; j++) {
                     depth_resize_val = (float(depth_resize.at<unsigned short>(j,i))/this->depthScale_)*1000.0;
                     if (float(depth_resize_val) >= depth_in_near && depth_resize_val <= depth_in_far) {
                         for (int check = 0; check < num_check; check++) { // check some more points in the coloum
@@ -435,6 +437,8 @@ namespace onboardDetector{
                     }
                 }
             }
+
+            if (y_down <= y_up) continue;
 
             // save bounding boxes in depth
             float bb_x = x / this->col_scale;

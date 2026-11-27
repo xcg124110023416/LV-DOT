@@ -16,6 +16,7 @@
 #include <nav_msgs/Odometry.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <vision_msgs/Detection2DArray.h>
+#include <std_msgs/Header.h>
 #include <image_transport/image_transport.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -36,6 +37,7 @@
 namespace onboardDetector{
     class dynamicDetector{
     private:
+        friend struct DynamicDetectorTestAccess;
         std::string ns_;
         std::string hint_;
 
@@ -57,10 +59,7 @@ namespace onboardDetector{
         ros::Subscriber yoloDetectionSub_;
         ros::Timer detectionTimer_;
         ros::Timer lidarDetectionTimer_;
-        ros::Timer trackingTimer_;
-        ros::Timer classificationTimer_;
         ros::Timer visTimer_;
-        ros::Timer publishTimer_;
         image_transport::Publisher uvDepthMapPub_;
         image_transport::Publisher uDepthMapPub_;
         image_transport::Publisher uvBirdViewPub_;
@@ -106,6 +105,7 @@ namespace onboardDetector{
 
         // LIDAR
         Eigen::Matrix4d body2Lidar_;
+        std::string lidarInputFrame_ = "body";
 
         // PARAMETETER
         // Topics
@@ -118,16 +118,16 @@ namespace onboardDetector{
         std::string odomTopicName_;
 
         // System
-        double dt_;
+        double maxObservationAge_ = 0.5;
+        double maxSensorSkew_ = 0.15;
+        double maxYoloSkew_ = 0.30;
+        double minPublishedBoxExtent_ = 0.10;
         bool enableDepthDetection_;
         bool enableLidarDetection_;
         bool enableYoloFiltering_;
         bool enableDebugVisualization_;
         double depthDetectionDt_;
         double lidarDetectionDt_;
-        double trackingDt_;
-        double classificationDt_;
-        double publishDt_;
         double visualizationDt_;
 
         // DBSCAN Common
@@ -179,6 +179,9 @@ namespace onboardDetector{
 
         // SENSOR DATA
         cv::Mat depthImage_;
+        std_msgs::Header depthHeader_;
+        std_msgs::Header lidarCloudHeader_;
+        std_msgs::Header lidarDetectionHeader_;
         Eigen::Vector3d position_; // robot position
         Eigen::Matrix3d orientation_; // robot orientation
         Eigen::Vector3d positionDepth_; // depth camera position
@@ -187,7 +190,7 @@ namespace onboardDetector{
         Eigen::Matrix3d orientationColor_; // color camera orientation
         Eigen::Vector3d positionLidar_; // color camera position
         Eigen::Matrix3d orientationLidar_; // color camera orientation
-        bool hasSensorPose_;
+        bool hasSensorPose_ = false;
         Eigen::Vector3d localSensorRange_ {5.0, 5.0, 5.0};
         Eigen::Vector3d localLidarRange_ {10.0, 10.0, 5.0};
 
@@ -198,7 +201,6 @@ namespace onboardDetector{
 
         // DETECTOR DATA
         std::vector<onboardDetector::box3D> uvBBoxes_; // uv detector bounding boxes
-        int projPointsNum_ = 0;
         std::vector<Eigen::Vector3d> projPoints_; // projected points from depth image
         std::vector<double> pointsDepth_;
         std::vector<Eigen::Vector3d> filteredDepthPoints_; // filtered point cloud data
@@ -217,7 +219,15 @@ namespace onboardDetector{
         std::vector<onboardDetector::box3D> dynamicBBoxes_; // boxes classified as dynamic
 
         // TRACKING AND ASSOCIATION DATA
-        bool newDetectFlag_;
+        struct Measurement {
+            ros::Time stamp;
+            Eigen::Vector2d center;
+        };
+        ros::Time usedDepthStamp_, usedLidarStamp_;
+        std_msgs::Header detectionHeader_, trackingHeader_, classificationHeader_;
+        ros::Time publishedStamp_;
+        double trackingStep_ = 0.0;
+        std::vector<std::deque<Measurement>> measurementHist_;
         std::vector<std::deque<onboardDetector::box3D>> boxHist_; // data association result: history of filtered bounding boxes for each box in current frame
         std::vector<std::deque<std::vector<Eigen::Vector3d>>> pcHist_; // data association result: history of filtered pc clusteres for each pc cluster in current frame
         std::vector<std::deque<Eigen::Vector3d>> pcCenterHist_; 
@@ -226,6 +236,13 @@ namespace onboardDetector{
         // YOLO RESULTS
         vision_msgs::Detection2DArray yoloDetectionResults_; // yolo detected 2D results
         cv::Mat detectedColorImage_;
+
+        bool observationFresh(const ros::Time& stamp, const ros::Time& now) const;
+        bool selectDetectionHeader(const ros::Time& now, std_msgs::Header& header) const;
+        bool acceptsLidarFrame(const std::string& cloudFrame, const std::string& bodyFrame) const;
+        bool hasFreshYoloDetections(const ros::Time& now) const;
+        void updateTracks();
+        void classifyTracks();
 
     public:
         typedef std::shared_ptr<dynamicDetector> Ptr;
@@ -250,10 +267,7 @@ namespace onboardDetector{
         void yoloDetectionCB(const vision_msgs::Detection2DArrayConstPtr& detections);
         void detectionCB(const ros::TimerEvent&);
         void lidarDetectionCB(const ros::TimerEvent&);
-        void trackingCB(const ros::TimerEvent&);
-        void classificationCB(const ros::TimerEvent&);
         void visCB(const ros::TimerEvent&);
-        void publishCB(const ros::TimerEvent&);
 
         // detect function
         void uvDetect();
@@ -280,9 +294,7 @@ namespace onboardDetector{
         void linearProp(std::vector<onboardDetector::box3D>& propedBoxes, std::vector<Eigen::Vector3d>& propedPcCenters);
         void findBestMatch(const std::vector<onboardDetector::box3D>& prevBBoxes, const std::vector<Eigen::VectorXd>& prevBoxesFeat, const std::vector<onboardDetector::box3D>& propedBoxes, const std::vector<Eigen::VectorXd>& propedBoxesFeat, const std::vector<Eigen::VectorXd>& currBoxesFeat, std::vector<int>& bestMatch);
         void kalmanFilterAndUpdateHist(const std::vector<int>& bestMatch);
-        void kalmanFilterMatrixVel(const onboardDetector::box3D& currDetectedBBox, MatrixXd& states, MatrixXd& A, MatrixXd& B, MatrixXd& H, MatrixXd& P, MatrixXd& Q, MatrixXd& R);
         void kalmanFilterMatrixAcc(const onboardDetector::box3D& currDetectedBBox, MatrixXd& states, MatrixXd& A, MatrixXd& B, MatrixXd& H, MatrixXd& P, MatrixXd& Q, MatrixXd& R);
-        void getKalmanObservationVel(const onboardDetector::box3D& currDetectedBBox, int bestMatchIdx, MatrixXd& Z);
         void getKalmanObservationAcc(const onboardDetector::box3D& currDetectedBBox, int bestMatchIdx, MatrixXd& Z);
 
 
@@ -318,8 +330,7 @@ namespace onboardDetector{
         void indexToPos(const Eigen::Vector3i& idx, Eigen::Vector3d& pos, double res);
         void getCameraPose(const geometry_msgs::PoseStampedConstPtr& pose, Eigen::Matrix4d& camPoseDepthMatrix, Eigen::Matrix4d& camPoseColorMatrix);
         void getCameraPose(const nav_msgs::OdometryConstPtr& odom, Eigen::Matrix4d& camPoseDepthMatrix, Eigen::Matrix4d& camPoseColorMatrix);
-        void getLidarPose(const geometry_msgs::PoseStampedConstPtr& pose, Eigen::Matrix4d& lidarPoseMatrix);
-        void getLidarPose(const nav_msgs::OdometryConstPtr& odom, Eigen::Matrix4d& lidarPoseMatrix);
+        Eigen::Matrix4d getLidarCloudPose(const geometry_msgs::Pose& bodyPose) const;
         onboardDetector::Point eigenToDBPoint(const Eigen::Vector3d& p);
         Eigen::Vector3d dbPointToEigen(const onboardDetector::Point& pDB);
         void eigenToDBPointVec(const std::vector<Eigen::Vector3d>& points, std::vector<onboardDetector::Point>& pointsDB, int size);  
@@ -396,38 +407,6 @@ namespace onboardDetector{
         camPoseColorMatrix = map2body * this->body2CamColor_;
     }
 
-    inline void dynamicDetector::getLidarPose(const geometry_msgs::PoseStampedConstPtr& pose, Eigen::Matrix4d& lidarPoseMatrix){
-        Eigen::Quaterniond quat;
-        quat = Eigen::Quaterniond(pose->pose.orientation.w, pose->pose.orientation.x, pose->pose.orientation.y, pose->pose.orientation.z);
-        Eigen::Matrix3d rot = quat.toRotationMatrix();
-
-        // convert body pose to camera pose
-        Eigen::Matrix4d map2body; map2body.setZero();
-        map2body.block<3, 3>(0, 0) = rot;
-        map2body(0, 3) = pose->pose.position.x; 
-        map2body(1, 3) = pose->pose.position.y;
-        map2body(2, 3) = pose->pose.position.z;
-        map2body(3, 3) = 1.0;
-
-        lidarPoseMatrix = map2body * this->body2Lidar_;
-    }
-
-    inline void dynamicDetector::getLidarPose(const nav_msgs::OdometryConstPtr& odom, Eigen::Matrix4d& lidarPoseMatrix){
-        Eigen::Quaterniond quat;
-        quat = Eigen::Quaterniond(odom->pose.pose.orientation.w, odom->pose.pose.orientation.x, odom->pose.pose.orientation.y, odom->pose.pose.orientation.z);
-        Eigen::Matrix3d rot = quat.toRotationMatrix();
-
-        // convert body pose to camera pose
-        Eigen::Matrix4d map2body; map2body.setZero();
-        map2body.block<3, 3>(0, 0) = rot;
-        map2body(0, 3) = odom->pose.pose.position.x; 
-        map2body(1, 3) = odom->pose.pose.position.y;
-        map2body(2, 3) = odom->pose.pose.position.z;
-        map2body(3, 3) = 1.0;
-
-        lidarPoseMatrix = map2body * this->body2Lidar_;
-    }
-    
     inline onboardDetector::Point dynamicDetector::eigenToDBPoint(const Eigen::Vector3d& p){
         onboardDetector::Point pDB;
         pDB.x = p(0);

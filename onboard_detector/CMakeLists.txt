@@ -215,10 +215,14 @@ target_link_libraries(fake_detector_node ${PROJECT_NAME})
 #############
 
 ## Add gtest based cpp test target and link libraries
-# catkin_add_gtest(${PROJECT_NAME}-test test/test_onboard_detector.cpp)
-# if(TARGET ${PROJECT_NAME}-test)
-#   target_link_libraries(${PROJECT_NAME}-test ${PROJECT_NAME})
-# endif()
+if(CATKIN_ENABLE_TESTING)
+  find_package(rostest REQUIRED)
+  add_rostest_gtest(test_dynamic_detector test/dynamic_detector.launch test/test_dynamic_detector.cpp)
+  if(TARGET test_dynamic_detector)
+    add_dependencies(test_dynamic_detector ${${PROJECT_NAME}_EXPORTED_TARGETS})
+    target_link_libraries(test_dynamic_detector ${PROJECT_NAME})
+  endif()
+endif()
 
 ## Add folders to be run by python nosetests
 # catkin_add_nosetests(test)

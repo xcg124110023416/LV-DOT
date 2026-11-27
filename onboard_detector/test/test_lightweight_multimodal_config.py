@@ -18,8 +18,8 @@ class LightweightMultimodalConfigTest(unittest.TestCase):
         self.assertTrue(params["enable_yolo_filtering"])
         self.assertFalse(params["enable_debug_visualization"])
 
-        self.assertGreaterEqual(params["tracking_rate"], params["lidar_detection_rate"])
-        self.assertGreaterEqual(params["tracking_rate"], params["depth_detection_rate"])
+        self.assertGreater(params["lidar_detection_rate"], 0)
+        self.assertGreater(params["depth_detection_rate"], 0)
         self.assertLessEqual(params["yolo_detection_rate"], params["depth_detection_rate"])
         self.assertEqual(params["lidar_pointcloud_topic"], "/cloud_registered_body")
 
@@ -33,7 +33,7 @@ class LightweightMultimodalConfigTest(unittest.TestCase):
         )
         self.assertIn("yolo_detection_rate", launch)
 
-    def test_dynamic_detector_uses_independent_timers_and_feature_flags(self):
+    def test_dynamic_detector_uses_independent_sensor_timers_and_feature_flags(self):
         header = (PKG / "include" / "onboard_detector" / "dynamicDetector.h").read_text()
         impl = (PKG / "include" / "onboard_detector" / "dynamicDetector.cpp").read_text()
 
@@ -44,9 +44,6 @@ class LightweightMultimodalConfigTest(unittest.TestCase):
             "enableDebugVisualization_",
             "depthDetectionDt_",
             "lidarDetectionDt_",
-            "trackingDt_",
-            "classificationDt_",
-            "publishDt_",
         ):
             self.assertIn(field, header)
 
@@ -56,7 +53,6 @@ class LightweightMultimodalConfigTest(unittest.TestCase):
         self.assertIn("enable_debug_visualization", impl)
         self.assertIn("depthDetectionDt_", impl)
         self.assertIn("lidarDetectionDt_", impl)
-        self.assertIn("publishTimer_", header)
 
         timer_durations = {
             duration.replace("this->", "")
@@ -64,9 +60,6 @@ class LightweightMultimodalConfigTest(unittest.TestCase):
         }
         self.assertIn("depthDetectionDt_", timer_durations)
         self.assertIn("lidarDetectionDt_", timer_durations)
-        self.assertIn("trackingDt_", timer_durations)
-        self.assertIn("classificationDt_", timer_durations)
-        self.assertIn("publishDt_", timer_durations)
 
     def test_yolo_node_reads_rate_and_topic_from_ros_params(self):
         yolo = (PKG / "scripts" / "yolo_detector" / "yolov11_detector.py").read_text()

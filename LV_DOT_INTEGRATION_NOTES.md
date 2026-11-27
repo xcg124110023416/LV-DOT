@@ -19,7 +19,7 @@ flowchart TD
     subgraph YOLO["YOLO semantic detection branch"]
         YENTRY --> C1["Color image topic<br/>/camera/color/image_raw"]
         C1 --> C2["YOLOv11 inference<br/>detect person"]
-        C2 --> C3["Publish 2D person boxes<br/>/yolo_detector/detected_bounding_boxes"]
+        C2 --> C3["Publish 2D person boxes with the image capture stamp<br/>/yolo_detector/detected_bounding_boxes"]
     end
 
     subgraph DEPTH["Depth image detection branch"]
@@ -51,7 +51,7 @@ flowchart TD
     subgraph FUSION["Multi-source fusion and human confirmation"]
         D3 --> F1["Depth / LiDAR 3D BBox fusion<br/>based on 3D IoU"]
         L3 --> F1
-        C3 --> F2["YOLO 2D box"]
+        C3 --> F2["YOLO 2D boxes within the sensor time window"]
         F1 --> F3["Project 3D BBox<br/>to image plane"]
         F2 --> F4["2D IoU matching<br/>YOLO person box vs projected 3D box"]
         F3 --> F4
@@ -76,7 +76,7 @@ flowchart TD
     end
 
     subgraph OUTPUT["Planner output"]
-        T6 --> O1["Publish DynamicObstacles"]
+        T6 --> O1["Publish DynamicObstacles in the detection callback"]
         O1 --> O2["/onboard_detector/dynamic_obstacles_info"]
         O2 --> O3["position[]<br/>velocity[]<br/>size[]"]
         O3 --> O4["cane_planner subscribes<br/>for dynamic avoidance"]
@@ -131,25 +131,35 @@ This allows YOLO to be disabled or retargeted without editing code.
 
 ## Point Cloud Frame Assumption
 
-The LV-DOT LiDAR callback assumes the input point cloud is in a local
-body/LiDAR-like frame, not already in the global map frame.
+The default `lidar_input_frame: body` expects FAST-LIO's
+`/cloud_registered_body`. FAST-LIO already applies LiDAR-to-IMU calibration
+before publishing these points. LV-DOT applies the odometry pose once to
+transform the body cloud into the odometry parent frame. The cloud's frame must
+match odometry's `child_frame_id` (or `body` in PoseStamped mode).
 
-In `dynamicDetector::lidarOdomCB` and `dynamicDetector::lidarPoseCB`, the code:
+For raw sensor coordinates, set `lidar_input_frame: lidar`, configure
+`lidar_pointcloud_topic` with the raw topic, and provide the row-major 4×4
+`body_to_lidar` matrix that maps LiDAR points into the body frame. LV-DOT
+composes that matrix with the body pose.
 
-1. Converts the input `PointCloud2` to PCL.
-2. Filters points using the cloud's own local `x/y` values within
-   `localLidarRange_`.
-3. Applies the current LiDAR pose transform to move the cloud into the map
-   frame.
+## D455 camera extrinsics
 
-Because of this, the preferred LiDAR input is:
+The detector multiplies `body_to_camera_depth` and `body_to_camera_color`
+by the body pose to place optical points in the odometry parent frame.
+Each matrix maps optical right, down and forward to body right, down and
+forward. The installed D455 faces body +X with no roll. Body +Y is left and
+body +Z is up for this configuration.
 
-```text
-/cloud_registered_body
-```
-
-FAST-LIO publishes this topic with `frame_id = body`, which matches the current
-LV-DOT assumption.
+The two translations share an initial estimate for the D455 housing center.
+The measured offset from the Mid-360 center is 3 cm forward, 3 cm left and
+5 cm down, expressed along the body axes. Adding the LiDAR origin from
+`plan_manage/config/mid360.yaml` (`mapping.extrinsic_T`) gives
+`[0.019, 0.00671, -0.00588]` m in the Mid-360 IMU frame. This calculation
+uses the measured radar center as an approximation of the LiDAR frame
+origin. Refine each optical origin and mounting angle from hardware alignment.
+With the cane held still, compare the projected depth points and LiDAR points
+on a box straight ahead and to the side, then check that the LiDAR projection
+overlays the box in the color image.
 
 ## Global Cloud Caveat
 
@@ -166,6 +176,53 @@ apply another body-to-map transform.
 
 Use a global cloud only after adding an explicit "cloud already in map frame"
 mode that skips the local-frame filtering and transform path.
+
+## Detector observation timing
+
+Each accepted detection runs tracking, classification and publication in order,
+within the same callback. The depth and LiDAR detection timers still set their
+respective processing rates. A fresh detection with no boxes clears tracking.
+History is preserved between detections. The association prediction and Kalman
+transition use the interval between accepted detections. Velocity differences
+use raw measured centers and their timestamps. The detector no longer reads
+`time_step`, `tracking_rate`, `classification_rate` or
+`dynamic_obstacle_publish_rate`.
+
+With both sensors enabled, each fused detection requires a new depth image and
+a new processed LiDAR cloud in the same pose parent frame. Their capture times
+must be within `max_sensor_skew` (default 0.15 s) and each must be within
+`max_observation_age` (default 0.5 s). The fused message uses the older input's
+stamp as a conservative timestamp and reports the actual pose parent frame
+(typically `camera_init` with FAST-LIO). Ensure TF connects that frame to the
+planner's `world`.
+
+`/onboard_detector/dynamic_obstacles_info` publishes each classified result
+at most once. If either enabled input stops advancing, output pauses and the
+planner can expire the last observation. Fresh valid inputs with no classified
+obstacles still publish an empty observation. For an intentional single-sensor
+deployment, disable the other sensor in the detector settings. Color-based
+labeling uses the camera pose from the depth branch.
+
+Both YOLO publishers attach the input color image's header to their result,
+including results with zero people. They process each capture at most once.
+LV-DOT uses YOLO for labeling and splitting only while its result is fresh and
+within `max_yolo_skew` (default 0.30 s) of each active geometry input.
+Only boxes with a finite center depth greater than 0.10 m in the color optical
+frame are projected for matching. Boxes skipped by this check still enter tracking.
+Depth and LiDAR fusion continue through a missing or stale YOLO stream.
+Only frames confirmed by motion detection can carry a dynamic classification
+forward. The C++ detector copies and annotates the color image only with debug
+visualization enabled.
+
+At publication, boxes with finite nonnegative dimensions get a minimum full
+extent of `min_published_box_extent` (default 0.10 m) along each axis. The
+published box still has the original center. This handles thin detections
+without expanding the boxes used by association or classification.
+
+The dynamic obstacle topic publishes at most five boxes per observation. When
+more are classified, it keeps the five closest box centers by horizontal
+distance to the current body position. Tracking and classification still use
+all detected boxes.
 
 ## Resolved Integration Issues
 
@@ -196,6 +253,6 @@ For a full perception run, also verify:
 
 1. Camera intrinsics match the actual RGB-D stream.
 2. `body_to_camera_depth`, `body_to_camera_color`, and `body_to_lidar` extrinsics
-   match the robot model.
+   match the robot model. `body_to_lidar` is applied only in raw LiDAR mode.
 3. YOLO runtime dependencies and `yolo11n.pt` are available.
 4. `/Odometry` is consistent with the body-frame point cloud used by LV-DOT.

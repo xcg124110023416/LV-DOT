@@ -4,8 +4,24 @@
     function implementation of dynamic osbtacle detector
 */
 #include <onboard_detector/dynamicDetector.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
 
 namespace onboardDetector{
+    namespace {
+        Eigen::Matrix<double, 6, 6> accelerationTransition(double dt) {
+            Eigen::Matrix<double, 6, 6> transition = Eigen::Matrix<double, 6, 6>::Identity();
+            for (int axis = 0; axis < 2; ++axis) {
+                transition(axis, axis + 2) = dt;
+                transition(axis, axis + 4) = 0.5 * dt * dt;
+                transition(axis + 2, axis + 4) = dt;
+            }
+            return transition;
+        }
+    }
+
     dynamicDetector::dynamicDetector(){
         this->ns_ = "onboard_detector";
         this->hint_ = "[onboardDetector]";
@@ -186,8 +202,14 @@ namespace onboardDetector{
         else{
             cout << this->hint_ << ": Depth image rows: " << this->imgRows_ << endl;
         }
-        this->projPoints_.resize(this->imgCols_ * this->imgRows_ / (this->skipPixel_ * this->skipPixel_));
-        this->pointsDepth_.resize(this->imgCols_ * this->imgRows_ / (this->skipPixel_ * this->skipPixel_));
+        if (this->imgCols_ <= 0 || this->imgRows_ <= 0 ||
+            this->skipPixel_ <= 0 || this->depthFilterMargin_ < 0) {
+            throw std::invalid_argument("Invalid onboard_detector depth image size or sampling parameters");
+        }
+        const auto depthCapacity = (static_cast<size_t>(this->imgCols_) / this->skipPixel_) *
+                                   (static_cast<size_t>(this->imgRows_) / this->skipPixel_);
+        this->projPoints_.reserve(depthCapacity);
+        this->pointsDepth_.reserve(depthCapacity);
         // ------------------------------------------------------------------------------------
 
 
@@ -217,27 +239,35 @@ namespace onboardDetector{
             }
         }
 
-        // transform matrix: body to lidar
-        std::vector<double> body2LidarVec (16);
-        if (not this->nh_.getParam(this->ns_ + "/body_to_lidar", body2LidarVec)){
-            ROS_ERROR("[dynamicDetector]: Please check body to lidar matrix!");
+        this->nh_.param<std::string>(this->ns_ + "/lidar_input_frame", this->lidarInputFrame_, "body");
+        if (this->lidarInputFrame_ != "body" && this->lidarInputFrame_ != "lidar") {
+            throw std::invalid_argument("onboard_detector lidar_input_frame must be body or lidar");
         }
-        else{
-            for (int i=0; i<4; ++i){
-                for (int j=0; j<4; ++j){
-                    this->body2Lidar_(i, j) = body2LidarVec[i * 4 + j];
-                }
+        this->body2Lidar_.setIdentity();
+        if (this->lidarInputFrame_ == "lidar") {
+            std::vector<double> extrinsic;
+            if (!this->nh_.getParam(this->ns_ + "/body_to_lidar", extrinsic) || extrinsic.size() != 16) {
+                throw std::invalid_argument("Raw LiDAR input requires a 4x4 body_to_lidar matrix");
+            }
+            this->body2Lidar_ = Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(extrinsic.data());
+            if (!this->body2Lidar_.allFinite()) {
+                throw std::invalid_argument("Nonfinite body_to_lidar matrix");
             }
         }
 
-        // time step
-        if (not this->nh_.getParam(this->ns_ + "/time_step", this->dt_)){
-            this->dt_ = 0.033;
-            std::cout << this->hint_ << ": No time step parameter found. Use default: 0.033." << std::endl;
+        this->nh_.param(this->ns_ + "/max_observation_age", this->maxObservationAge_, 0.5);
+        this->nh_.param(this->ns_ + "/max_sensor_skew", this->maxSensorSkew_, 0.15);
+        if (!std::isfinite(this->maxObservationAge_) || this->maxObservationAge_ <= 0.0 ||
+            !std::isfinite(this->maxSensorSkew_) || this->maxSensorSkew_ <= 0.0 ||
+            this->maxSensorSkew_ > this->maxObservationAge_) {
+            throw std::invalid_argument("Invalid onboard_detector observation age or sensor skew");
         }
-        else{
-            std::cout << this->hint_ << ": Time step for the system is set to: " << this->dt_ << std::endl;
-        }  
+        this->nh_.param(this->ns_ + "/max_yolo_skew", this->maxYoloSkew_, 0.30);
+        this->nh_.param(this->ns_ + "/min_published_box_extent", this->minPublishedBoxExtent_, 0.10);
+        if (!std::isfinite(this->maxYoloSkew_) || this->maxYoloSkew_ <= 0.0 ||
+            !std::isfinite(this->minPublishedBoxExtent_) || this->minPublishedBoxExtent_ < 0.0) {
+            throw std::invalid_argument("Invalid onboard_detector YOLO skew or minimum published box extent");
+        }
 
         if (not this->nh_.getParam(this->ns_ + "/enable_depth_detection", this->enableDepthDetection_)){
             this->enableDepthDetection_ = true;
@@ -274,9 +304,6 @@ namespace onboardDetector{
 
         this->depthDetectionDt_ = rateToDt("depth_detection_rate", 10.0);
         this->lidarDetectionDt_ = rateToDt("lidar_detection_rate", 15.0);
-        this->trackingDt_ = rateToDt("tracking_rate", 30.0);
-        this->classificationDt_ = rateToDt("classification_rate", 10.0);
-        this->publishDt_ = rateToDt("dynamic_obstacle_publish_rate", 15.0);
         this->visualizationDt_ = rateToDt("visualization_rate", 2.0);
 
         // ground height
@@ -681,7 +708,7 @@ namespace onboardDetector{
             exit(0);
         }
         // color image subscriber
-        if (this->enableYoloFiltering_ or this->enableDebugVisualization_){
+        if (this->enableDebugVisualization_){
             this->colorImgSub_ = this->nh_.subscribe(this->colorImgTopicName_, 10, &dynamicDetector::colorImgCB, this);
         }
 
@@ -700,19 +727,11 @@ namespace onboardDetector{
             this->lidarDetectionTimer_ = this->nh_.createTimer(ros::Duration(this->lidarDetectionDt_), &dynamicDetector::lidarDetectionCB, this);
         }
 
-        // tracking timer
-        this->trackingTimer_ = this->nh_.createTimer(ros::Duration(this->trackingDt_), &dynamicDetector::trackingCB, this);
-
-        // classification timer
-        this->classificationTimer_ = this->nh_.createTimer(ros::Duration(this->classificationDt_), &dynamicDetector::classificationCB, this);
-    
         // visualization timer
         if (this->enableDebugVisualization_){
             this->visTimer_ = this->nh_.createTimer(ros::Duration(this->visualizationDt_), &dynamicDetector::visCB, this);
         }
 
-        this->publishTimer_ = this->nh_.createTimer(ros::Duration(this->publishDt_), &dynamicDetector::publishCB, this);
-        
 		// get dynamic obstacle service
 		// this->getDynamicObstacleServer_ = this->nh_.advertiseService("onboard_detector/get_dynamic_obstacles", &dynamicDetector::getDynamicObstacles, this);
     }
@@ -771,12 +790,17 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::depthPoseCB(const sensor_msgs::ImageConstPtr& img, const geometry_msgs::PoseStampedConstPtr& pose){
+        if (!this->observationFresh(img->header.stamp, ros::Time::now()) ||
+            img->header.stamp <= this->depthHeader_.stamp || pose->header.frame_id.empty()) return;
         // store current depth image
         cv_bridge::CvImagePtr imgPtr = cv_bridge::toCvCopy(img, img->encoding);
         if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1){
             (imgPtr->image).convertTo(imgPtr->image, CV_16UC1, this->depthScale_);
         }
+        if (imgPtr->image.empty() || imgPtr->image.type() != CV_16UC1) return;
         imgPtr->image.copyTo(this->depthImage_);
+        this->depthHeader_ = pose->header;
+        this->depthHeader_.stamp = img->header.stamp;
 
         // store current position and orientation (camera)
         Eigen::Matrix4d camPoseDepthMatrix, camPoseColorMatrix;
@@ -804,12 +828,17 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::depthOdomCB(const sensor_msgs::ImageConstPtr& img, const nav_msgs::OdometryConstPtr& odom){
+        if (!this->observationFresh(img->header.stamp, ros::Time::now()) ||
+            img->header.stamp <= this->depthHeader_.stamp || odom->header.frame_id.empty()) return;
         // store current depth image
         cv_bridge::CvImagePtr imgPtr = cv_bridge::toCvCopy(img, img->encoding);
         if (img->encoding == sensor_msgs::image_encodings::TYPE_32FC1){
             (imgPtr->image).convertTo(imgPtr->image, CV_16UC1, this->depthScale_);
         }
+        if (imgPtr->image.empty() || imgPtr->image.type() != CV_16UC1) return;
         imgPtr->image.copyTo(this->depthImage_);
+        this->depthHeader_ = odom->header;
+        this->depthHeader_.stamp = img->header.stamp;
 
         // store current position and orientation (camera)
         Eigen::Matrix4d camPoseDepthMatrix, camPoseColorMatrix;
@@ -837,6 +866,10 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::lidarPoseCB(const sensor_msgs::PointCloud2ConstPtr& cloudMsg, const geometry_msgs::PoseStampedConstPtr& pose){
+        if (!this->observationFresh(cloudMsg->header.stamp, ros::Time::now()) ||
+            cloudMsg->header.stamp <= this->lidarCloudHeader_.stamp || pose->header.frame_id.empty() ||
+            cloudMsg->data.empty()) return;
+        if (!this->acceptsLidarFrame(cloudMsg->header.frame_id, "body")) return;
         // for visualization
         this->latestCloud_ = cloudMsg;
 
@@ -879,8 +912,7 @@ namespace onboardDetector{
         }
 
         // store current position and orientation before transforming this frame
-        Eigen::Matrix4d lidarPoseMatrix;
-        this->getLidarPose(pose, lidarPoseMatrix);
+        const Eigen::Matrix4d lidarPoseMatrix = this->getLidarCloudPose(pose->pose);
 
         this->position_(0) = pose->pose.position.x;
         this->position_(1) = pose->pose.position.y;
@@ -931,6 +963,8 @@ namespace onboardDetector{
         }
 
         this->lidarCloud_ = downsampledCloud;
+        this->lidarCloudHeader_ = pose->header;
+        this->lidarCloudHeader_.stamp = cloudMsg->header.stamp;
         sensor_msgs::PointCloud2 outputCloud;
         pcl::toROSMsg(*this->lidarCloud_, outputCloud); // Convert to ROS message
         outputCloud.header.frame_id = "map";    // Set appropriate frame ID
@@ -940,6 +974,10 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::lidarOdomCB(const sensor_msgs::PointCloud2ConstPtr& cloudMsg, const nav_msgs::OdometryConstPtr& odom){
+        if (!this->observationFresh(cloudMsg->header.stamp, ros::Time::now()) ||
+            cloudMsg->header.stamp <= this->lidarCloudHeader_.stamp || odom->header.frame_id.empty() ||
+            cloudMsg->data.empty()) return;
+        if (!this->acceptsLidarFrame(cloudMsg->header.frame_id, odom->child_frame_id)) return;
         // for visualization
         this->latestCloud_ = cloudMsg;
 
@@ -982,8 +1020,7 @@ namespace onboardDetector{
         }
 
         // store current position and orientation before transforming this frame
-        Eigen::Matrix4d lidarPoseMatrix;
-        this->getLidarPose(odom, lidarPoseMatrix);
+        const Eigen::Matrix4d lidarPoseMatrix = this->getLidarCloudPose(odom->pose.pose);
 
         this->position_(0) = odom->pose.pose.position.x;
         this->position_(1) = odom->pose.pose.position.y;
@@ -1034,6 +1071,8 @@ namespace onboardDetector{
         }
 
         this->lidarCloud_ = downsampledCloud;
+        this->lidarCloudHeader_ = odom->header;
+        this->lidarCloudHeader_.stamp = cloudMsg->header.stamp;
         sensor_msgs::PointCloud2 outputCloud;
         pcl::toROSMsg(*this->lidarCloud_, outputCloud); // Convert to ROS message
         outputCloud.header.frame_id = "map";    // Set appropriate frame ID
@@ -1048,50 +1087,110 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::yoloDetectionCB(const vision_msgs::Detection2DArrayConstPtr& detections){
-        if (not this->enableYoloFiltering_){
-            return;
-        }
+        const auto& stamp = detections->header.stamp;
+        if (!this->enableYoloFiltering_ ||
+            stamp <= this->yoloDetectionResults_.header.stamp ||
+            !this->observationFresh(stamp, ros::Time::now())) return;
         this->yoloDetectionResults_ = *detections;
     }
 
+    bool dynamicDetector::hasFreshYoloDetections(const ros::Time& now) const {
+        const auto& stamp = this->yoloDetectionResults_.header.stamp;
+        return this->enableDepthDetection_ && this->enableYoloFiltering_ &&
+               !this->yoloDetectionResults_.detections.empty() &&
+               this->observationFresh(stamp, now) &&
+               std::abs((stamp - this->depthHeader_.stamp).toSec()) <= this->maxYoloSkew_ &&
+               (!this->enableLidarDetection_ ||
+                std::abs((stamp - this->lidarDetectionHeader_.stamp).toSec()) <= this->maxYoloSkew_);
+    }
+
    
-    void dynamicDetector::lidarDetectionCB(const ros::TimerEvent&){
-        if (not this->enableLidarDetection_){
-            return;
-        }
+    void dynamicDetector::lidarDetectionCB(const ros::TimerEvent& event){
+        if (!this->enableLidarDetection_ ||
+            !this->observationFresh(this->lidarCloudHeader_.stamp, ros::Time::now()) ||
+            this->lidarCloudHeader_.stamp <= this->lidarDetectionHeader_.stamp) return;
         this->lidarDetect();
+        this->lidarDetectionHeader_ = this->lidarCloudHeader_;
+        if (!this->enableDepthDetection_) this->detectionCB(event);
+    }
+
+    bool dynamicDetector::observationFresh(const ros::Time& stamp, const ros::Time& now) const {
+        return !stamp.isZero() && stamp <= now && (now - stamp).toSec() <= this->maxObservationAge_;
+    }
+
+    bool dynamicDetector::acceptsLidarFrame(const std::string& cloudFrame, const std::string& bodyFrame) const {
+        const bool isBody = !bodyFrame.empty() && cloudFrame == bodyFrame;
+        if (!cloudFrame.empty() && (isBody == (this->lidarInputFrame_ == "body"))) return true;
+        ROS_WARN_THROTTLE(2.0, "LV-DOT point cloud frame '%s' does not match lidar_input_frame=%s (body frame '%s')",
+                          cloudFrame.c_str(), this->lidarInputFrame_.c_str(), bodyFrame.c_str());
+        return false;
+    }
+
+    Eigen::Matrix4d dynamicDetector::getLidarCloudPose(const geometry_msgs::Pose& bodyPose) const {
+        const auto& q = bodyPose.orientation;
+        Eigen::Matrix4d parentFromBody = Eigen::Matrix4d::Identity();
+        parentFromBody.block<3, 3>(0, 0) = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
+        parentFromBody.block<3, 1>(0, 3) = Eigen::Vector3d(bodyPose.position.x, bodyPose.position.y, bodyPose.position.z);
+        if (this->lidarInputFrame_ == "lidar") return parentFromBody * this->body2Lidar_;
+        return parentFromBody;
+    }
+
+    bool dynamicDetector::selectDetectionHeader(const ros::Time& now, std_msgs::Header& header) const {
+        if (!this->enableDepthDetection_ && !this->enableLidarDetection_) return false;
+        const auto& depth = this->depthHeader_;
+        const auto& lidar = this->lidarDetectionHeader_;
+        if (this->enableDepthDetection_ &&
+            (!this->observationFresh(depth.stamp, now) || depth.stamp <= this->usedDepthStamp_)) return false;
+        if (this->enableLidarDetection_ &&
+            (!this->observationFresh(lidar.stamp, now) || lidar.stamp <= this->usedLidarStamp_)) return false;
+        if (this->enableDepthDetection_ && this->enableLidarDetection_) {
+            if (depth.frame_id != lidar.frame_id) {
+                ROS_WARN_THROTTLE(2.0, "LV-DOT cannot fuse depth frame '%s' with LiDAR frame '%s'",
+                                  depth.frame_id.c_str(), lidar.frame_id.c_str());
+                return false;
+            }
+            if (std::abs((depth.stamp - lidar.stamp).toSec()) > this->maxSensorSkew_) return false;
+            // Use the oldest input to bound the age of the fused result.
+            header = depth.stamp <= lidar.stamp ? depth : lidar;
+        } else {
+            header = this->enableDepthDetection_ ? depth : lidar;
+        }
+        return true;
     }
 
     void dynamicDetector::detectionCB(const ros::TimerEvent&){
-        if (not this->enableDepthDetection_){
-            return;
+        std_msgs::Header header;
+        if (!this->selectDetectionHeader(ros::Time::now(), header)) return;
+        if (this->enableDepthDetection_) {
+            this->dbscanDetect();
+            this->uvDetect();
+            this->usedDepthStamp_ = this->depthHeader_.stamp;
         }
-        // detection thread
-        this->dbscanDetect();
-        this->uvDetect();
-        // ros::Time start = ros::Time::now();
+        if (this->enableLidarDetection_) this->usedLidarStamp_ = this->lidarDetectionHeader_.stamp;
         this->filterLVBBoxes();
-        // ros::Time end = ros::Time::now();
-        // ROS_INFO("filtering time: %f", (end - start).toSec());
-        this->newDetectFlag_ = true; // get a new detection
+        this->detectionHeader_ = header;
+        this->updateTracks();
+        this->classifyTracks();
+        this->publishDynamicObstacles();
     }
 
-    void dynamicDetector::trackingCB(const ros::TimerEvent&){
-        // data association thread
+    void dynamicDetector::updateTracks(){
+        if (this->detectionHeader_.stamp <= this->trackingHeader_.stamp) return;
+        this->trackingStep_ = (this->detectionHeader_.stamp - this->trackingHeader_.stamp).toSec();
         std::vector<int> bestMatch; // for each current detection, which index of previous obstacle match
-        this->boxAssociation(bestMatch);
-        // kalman filter tracking
-        if (bestMatch.size()){
-            this->kalmanFilterAndUpdateHist(bestMatch);
+        if (this->trackingStep_ > this->maxObservationAge_ ||
+            this->detectionHeader_.frame_id != this->trackingHeader_.frame_id) {
+            bestMatch.assign(this->filteredBBoxes_.size(), -1);
+        } else {
+            this->boxAssociation(bestMatch);
         }
-        else {
-            this->boxHist_.clear();
-            this->pcHist_.clear();
-            this->pcCenterHist_.clear();
-        }
+        // A fresh empty detection replaces all track data together.
+        this->kalmanFilterAndUpdateHist(bestMatch);
+        this->trackingHeader_ = this->detectionHeader_;
     }
 
-    void dynamicDetector::classificationCB(const ros::TimerEvent&){
+    void dynamicDetector::classifyTracks(){
+        if (this->trackingHeader_.stamp <= this->classificationHeader_.stamp) return;
         // Identification thread
         std::vector<onboardDetector::box3D> dynamicBBoxesTemp;
 
@@ -1116,6 +1215,10 @@ namespace onboardDetector{
             else{
                 curFrameGap = this->skipFrame_;
             }
+            if (curFrameGap <= 0) continue;
+            const auto& measurements = this->measurementHist_[i];
+            const double elapsed = (measurements.front().stamp - measurements[curFrameGap].stamp).toSec();
+            if (elapsed <= 0.0) continue;
             // ===================================================================================
 
 
@@ -1124,7 +1227,9 @@ namespace onboardDetector{
             int dynaFrames = 0;
             if (int(this->boxHist_[i].size()) > this->forceDynaCheckRange_){
                 for (int j=1 ; j<this->forceDynaCheckRange_+1 ; ++j){
-                    if (this->boxHist_[i][j].is_dynamic){
+                    // Count motion evidence so labels and carried classifications expire.
+                    const auto& previous = this->boxHist_[i][j];
+                    if (previous.is_dynamic && previous.is_dynamic_candidate){
                         ++dynaFrames;
                     }
                 }
@@ -1145,16 +1250,14 @@ namespace onboardDetector{
             int numPoints = currPc.size(); // it changes within loop
             int votes = 0;
 
-            Vbox(0) = (this->boxHist_[i][0].x - this->boxHist_[i][curFrameGap].x)/(this->dt_*curFrameGap);
-            Vbox(1) = (this->boxHist_[i][0].y - this->boxHist_[i][curFrameGap].y)/(this->dt_*curFrameGap);
-            Vbox(2) = (this->boxHist_[i][0].z - this->boxHist_[i][curFrameGap].z)/(this->dt_*curFrameGap);
+            Vbox.head<2>() = (measurements.front().center - measurements[curFrameGap].center) / elapsed;
             Vkf(0) = this->boxHist_[i][0].Vx;
             Vkf(1) = this->boxHist_[i][0].Vy;
 
             // find nearest neighbor
             for (size_t j=0 ; j<currPc.size() ; ++j){
-                double minDist = 2;
-                Eigen::Vector3d nearestVect;
+                double minDist = 2.0;
+                Eigen::Vector3d nearestVect = Eigen::Vector3d::Zero();
                 for (size_t k=0 ; k<prevPc.size() ; k++){ // find the nearest point in the previous pointcloud
                     double dist = (currPc[j]-prevPc[k]).norm();
                     if (abs(dist) < minDist){
@@ -1162,10 +1265,14 @@ namespace onboardDetector{
                         nearestVect = currPc[j]-prevPc[k];
                     }
                 }
-                Vcur = nearestVect/(this->dt_*curFrameGap); Vcur(2) = 0;
-                double velSim = Vcur.dot(Vbox)/(Vcur.norm()*Vbox.norm());
+                if (minDist == 2.0) {
+                    --numPoints;
+                    continue;
+                }
+                Vcur = nearestVect / elapsed;
+                Vcur(2) = 0;
 
-                if (velSim < 0){
+                if (Vcur.dot(Vbox) < 0.0){
                     --numPoints;
                 }
                 else{
@@ -1225,6 +1332,7 @@ namespace onboardDetector{
         }
 
         this->dynamicBBoxes_ = dynamicBBoxesTemp;
+        this->classificationHeader_ = this->trackingHeader_;
     }
 
     void dynamicDetector::visCB(const ros::TimerEvent&){
@@ -1253,10 +1361,6 @@ namespace onboardDetector{
 
         // this->publishHistoryTraj();
         // this->publishVelVis();
-    }
-
-    void dynamicDetector::publishCB(const ros::TimerEvent&){
-        this->publishDynamicObstacles();
     }
 
     void dynamicDetector::uvDetect(){
@@ -1527,13 +1631,18 @@ namespace onboardDetector{
 
 
         // STEP 5: If YOLO detection results are available, improve the classification and splitting potential incorrect bboxes
-        if (this->enableYoloFiltering_ and this->yoloDetectionResults_.detections.size() != 0) {
+        if (this->hasFreshYoloDetections(ros::Time::now())) {
             std::vector<int> best3DBBoxForYOLO(this->yoloDetectionResults_.detections.size(), -1);
 
-            // --- 预处理：先把所有 3D BBox 投影到 2D 图像平面 ---
-            vision_msgs::Detection2DArray filteredDetectionResults;
+            constexpr double minProjectionDepth = 0.10;
+            struct ProjectedBox {
+                int sourceIndex;
+                double left, top, right, bottom, area;
+            };
+            std::vector<ProjectedBox> projectedBoxes;
+            projectedBoxes.reserve(filteredBBoxesTemp.size());
             for (int j = 0; j < int(filteredBBoxesTemp.size()); ++j) {
-                onboardDetector::box3D bbox = filteredBBoxesTemp[j];
+                const auto& bbox = filteredBBoxesTemp[j];
 
                 // 1. 变换到相机坐标系
                 Eigen::Vector3d centerWorld(bbox.x, bbox.y, bbox.z);
@@ -1541,22 +1650,21 @@ namespace onboardDetector{
                 Eigen::Vector3d centerCam, sizeCam;
                 this->transformBBox(centerWorld, sizeWorld, -this->orientationColor_.inverse() * this->positionColor_, this->orientationColor_.inverse(), centerCam, sizeCam);
 
-                // 2. 计算 3D 框在相机下的角点
-                Eigen::Vector3d topleft(centerCam(0) - sizeCam(0) / 2, centerCam(1) - sizeCam(1) / 2, centerCam(2));
-                Eigen::Vector3d bottomright(centerCam(0) + sizeCam(0) / 2, centerCam(1) + sizeCam(1) / 2, centerCam(2));
+                const double depth = centerCam.z();
+                if (!std::isfinite(depth) || depth <= minProjectionDepth) continue;
 
-                // 3. 投影到像素平面 (Pinhole Model)
-                int tlX = (this->fxC_ * topleft(0) + this->cxC_ * topleft(2)) / topleft(2);
-                int tlY = (this->fyC_ * topleft(1) + this->cyC_ * topleft(2)) / topleft(2);
-                int brX = (this->fxC_ * bottomright(0) + this->cxC_ * bottomright(2)) / bottomright(2);
-                int brY = (this->fyC_ * bottomright(1) + this->cyC_ * bottomright(2)) / bottomright(2);
-
-                vision_msgs::Detection2D result;
-                result.bbox.center.x = tlX; // 注意：这里的 center.x 其实存的是左上角 X，为了后续计算方便，暂且复用结构体
-                result.bbox.center.y = tlY;
-                result.bbox.size_x = brX - tlX;
-                result.bbox.size_y = brY - tlY;
-                filteredDetectionResults.detections.push_back(result);
+                // Keep whole-pixel rounding while using floating point for IoU.
+                const double left = std::trunc(
+                    (this->fxC_ * (centerCam.x() - sizeCam.x() / 2) + this->cxC_ * depth) / depth);
+                const double top = std::trunc(
+                    (this->fyC_ * (centerCam.y() - sizeCam.y() / 2) + this->cyC_ * depth) / depth);
+                const double right = std::trunc(
+                    (this->fxC_ * (centerCam.x() + sizeCam.x() / 2) + this->cxC_ * depth) / depth);
+                const double bottom = std::trunc(
+                    (this->fyC_ * (centerCam.y() + sizeCam.y() / 2) + this->cyC_ * depth) / depth);
+                const double area = (right - left) * (bottom - top);
+                if (!std::isfinite(area) || right <= left || bottom <= top) continue;
+                projectedBoxes.push_back({j, left, top, right, bottom, area});
             }
 
             // --- 核心循环：将 YOLO 框与 3D 投影框进行 IoU 匹配 ---
@@ -1572,46 +1680,33 @@ namespace onboardDetector{
                 int brXTarget = int(tlXTarget + yoloW);
                 int brYTarget = int(tlYTarget + yoloH);
 
-                // 可视化：画出 YOLO 框 (Blue)
-                cv::Rect bboxVis;
-                bboxVis.x = tlXTarget;
-                bboxVis.y = tlYTarget;
-                bboxVis.width = brXTarget - tlXTarget;
-                bboxVis.height = brYTarget - tlYTarget;
-                cv::rectangle(this->detectedColorImage_, bboxVis, cv::Scalar(255, 0, 0), 2); // 减小线宽，太粗挡视野
-
-                // 添加文字标签
-                std::string text = "dynamic";
-                cv::putText(this->detectedColorImage_, text, cv::Point(bboxVis.x, bboxVis.y - 10), 
-                            cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 0, 0), 1); // 字体调小一点
+                if (this->enableDebugVisualization_ && !this->detectedColorImage_.empty()) {
+                    const cv::Rect bboxVis(tlXTarget, tlYTarget,
+                                           brXTarget - tlXTarget, brYTarget - tlYTarget);
+                    cv::rectangle(this->detectedColorImage_, bboxVis, cv::Scalar(255, 0, 0), 2);
+                    cv::putText(this->detectedColorImage_, "dynamic", cv::Point(tlXTarget, tlYTarget - 10),
+                                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 0, 0), 1);
+                }
 
                 double bestIOU = 0.0;
                 int bestIdx = -1;
                 
                 // 寻找 IoU 最大的 3D 框
-                for (int j = 0; j < int(filteredBBoxesTemp.size()); ++j) {
-                    // 取出之前投影好的 3D 框坐标 (复用了 center.x 存左上角)
-                    int tlX = int(filteredDetectionResults.detections[j].bbox.center.x);
-                    int tlY = int(filteredDetectionResults.detections[j].bbox.center.y);
-                    int w = int(filteredDetectionResults.detections[j].bbox.size_x);
-                    int h = int(filteredDetectionResults.detections[j].bbox.size_y);
-                    int brX = tlX + w;
-                    int brY = tlY + h;
-
+                const double areaBoxTarget = (double(brXTarget) - tlXTarget) *
+                                             (double(brYTarget) - tlYTarget);
+                for (const auto& box : projectedBoxes) {
                     // 计算 Intersection
-                    double xOverlap = std::max(0.0, std::min((double)brX, (double)brXTarget) - std::max((double)tlX, (double)tlXTarget));
-                    double yOverlap = std::max(0.0, std::min((double)brY, (double)brYTarget) - std::max((double)tlY, (double)tlYTarget));
+                    double xOverlap = std::max(0.0, std::min(box.right, double(brXTarget)) - std::max(box.left, double(tlXTarget)));
+                    double yOverlap = std::max(0.0, std::min(box.bottom, double(brYTarget)) - std::max(box.top, double(tlYTarget)));
                     double intersection = xOverlap * yOverlap;
 
                     // 计算 Union
-                    double areaBox = (double)(w * h);
-                    double areaBoxTarget = (double)((brXTarget - tlXTarget) * (brYTarget - tlYTarget));
-                    double unionArea = areaBox + areaBoxTarget - intersection;
+                    double unionArea = box.area + areaBoxTarget - intersection;
 
                     double IOU = (unionArea <= 1e-6) ? 0 : intersection / unionArea;
                     if (IOU > bestIOU) {
                         bestIOU = IOU;
-                        bestIdx = j;
+                        bestIdx = box.sourceIndex;
                     }
                 }
 
@@ -1670,7 +1765,7 @@ namespace onboardDetector{
                         Eigen::Vector3d ptCam = this->orientationColor_.inverse() * (ptWorld - this->positionColor_);
                         
                         // 投影点到 2D
-                        if (ptCam(2) <= 0.1) continue; // 深度太近或在背后，跳过
+                        if (ptCam(2) <= minProjectionDepth) continue; // 深度太近或在背后，跳过
                         int u = (this->fxC_ * ptCam(0) + this->cxC_ * ptCam(2)) / ptCam(2);
                         int v = (this->fyC_ * ptCam(1) + this->cyC_ * ptCam(2)) / ptCam(2);
 
@@ -1787,42 +1882,33 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::projectDepthImage(){
-        this->projPointsNum_ = 0;
+        this->projPoints_.clear();
+        this->pointsDepth_.clear();
 
         int cols = this->depthImage_.cols;
         int rows = this->depthImage_.rows;
-        uint16_t* rowPtr;
-
-        Eigen::Vector3d currPointCam, currPointMap;
-        double depth;
         const double inv_factor = 1.0 / this->depthScale_;
         const double inv_fx = 1.0 / this->fx_;
         const double inv_fy = 1.0 / this->fy_;
 
         // iterate through each pixel in the depth image
         for (int v=this->depthFilterMargin_; v<rows-this->depthFilterMargin_; v=v+this->skipPixel_){ // row
-            rowPtr = this->depthImage_.ptr<uint16_t>(v) + this->depthFilterMargin_;
+            const auto* row = this->depthImage_.ptr<uint16_t>(v);
             for (int u=this->depthFilterMargin_; u<cols-this->depthFilterMargin_; u=u+this->skipPixel_){ // column
-                depth = (*rowPtr) * inv_factor;
+                const uint16_t raw = row[u];
+                double depth = raw * inv_factor;
                 
-                if (*rowPtr == 0) {
+                if (raw == 0) {
                     depth = this->raycastMaxLength_ + 0.1;
                 } else if (depth < this->depthMinValue_) {
                     continue;
                 } else if (depth > this->depthMaxValue_) {
                     depth = this->raycastMaxLength_ + 0.1;
                 }
-                rowPtr =  rowPtr + this->skipPixel_;
-
-                // get 3D point in camera frame
-                currPointCam(0) = (u - this->cx_) * depth * inv_fx;
-                currPointCam(1) = (v - this->cy_) * depth * inv_fy;
-                currPointCam(2) = depth;
-                currPointMap = this->orientationDepth_ * currPointCam + this->positionDepth_; // transform to map coordinate
-
-                this->projPoints_[this->projPointsNum_] = currPointMap;
-                this->pointsDepth_[this->projPointsNum_] = depth;
-                this->projPointsNum_ = this->projPointsNum_ + 1;
+                const Eigen::Vector3d pointCamera((u - this->cx_) * depth * inv_fx,
+                                                  (v - this->cy_) * depth * inv_fy, depth);
+                this->projPoints_.push_back(this->orientationDepth_ * pointCamera + this->positionDepth_);
+                this->pointsDepth_.push_back(depth);
             }
         } 
     }
@@ -1929,7 +2015,7 @@ namespace onboardDetector{
         // Iterate through each points in the cloud
         filteredPoints.clear();
         
-        for (int i=0; i<this->projPointsNum_; ++i){
+        for (size_t i = 0; i < points.size(); ++i){
             Eigen::Vector3d p = points[i];
 
             if (this->isInFilterRange(p) and p(2) >= this->groundHeight_ and this->pointsDepth_[i] <= this->raycastMaxLength_){
@@ -2020,32 +2106,11 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::boxAssociation(std::vector<int>& bestMatch){
-        int numObjs = int(this->filteredBBoxes_.size()); // current detected bboxes
-        if (this->boxHist_.size() == 0){ // initialize new bounding box history if no history exists
-            this->boxHist_.resize(numObjs);
-            this->pcHist_.resize(numObjs);
-            this->pcCenterHist_.resize(numObjs);
-            bestMatch.resize(this->filteredBBoxes_.size(), -1); // first detection no match
-            for (int i=0 ; i<numObjs ; ++i){
-                // initialize history for bbox, pc and KF
-                this->boxHist_[i].push_back(this->filteredBBoxes_[i]);
-                this->pcHist_[i].push_back(this->filteredPcClusters_[i]);
-                this->pcCenterHist_[i].push_back(this->filteredPcClusterCenters_[i]);
-                MatrixXd states, A, B, H, P, Q, R;       
-                this->kalmanFilterMatrixAcc(this->filteredBBoxes_[i], states, A, B, H, P, Q, R);
-                onboardDetector::kalman_filter newFilter;
-                newFilter.setup(states, A, B, H, P, Q, R);
-                this->filters_.push_back(newFilter);
-            }
+        if (this->boxHist_.empty() || this->filteredBBoxes_.empty()){
+            bestMatch.assign(this->filteredBBoxes_.size(), -1);
+            return;
         }
-        else{
-            // start association only if a new detection is available
-            if (this->newDetectFlag_){
-                this->boxAssociationHelper(bestMatch);
-            }
-        }
-
-        this->newDetectFlag_ = false; // the most recent detection has been associated
+        this->boxAssociationHelper(bestMatch);
     }
 
     void dynamicDetector::boxAssociationHelper(std::vector<int>& bestMatch){
@@ -2119,13 +2184,13 @@ namespace onboardDetector{
         onboardDetector::box3D propedBBox;
         for (size_t i=0 ; i<this->boxHist_.size() ; i++){
             propedBBox = this->boxHist_[i][0];
-            propedBBox.x += propedBBox.Vx*this->dt_;
-            propedBBox.y += propedBBox.Vy*this->dt_;
+            propedBBox.x += propedBBox.Vx * this->trackingStep_;
+            propedBBox.y += propedBBox.Vy * this->trackingStep_;
             propedBBoxes.push_back(propedBBox);
 
             Eigen::Vector3d propedPcCenter = this->pcCenterHist_[i][0];
-            propedPcCenter(0) += propedBBox.Vx*this->dt_;
-            propedPcCenter(1) += propedBBox.Vy*this->dt_;
+            propedPcCenter(0) += propedBBox.Vx * this->trackingStep_;
+            propedPcCenter(1) += propedBBox.Vy * this->trackingStep_;
             propedPcCenters.push_back(propedPcCenter);
         }
     }
@@ -2169,6 +2234,7 @@ namespace onboardDetector{
         std::vector<std::deque<onboardDetector::box3D>> boxHistTemp; 
         std::vector<std::deque<std::vector<Eigen::Vector3d>>> pcHistTemp;
         std::vector<std::deque<Eigen::Vector3d>> pcCenterHistTemp;
+        std::vector<std::deque<Measurement>> measurementHistTemp;
         std::vector<onboardDetector::kalman_filter> filtersTemp;
         std::deque<onboardDetector::box3D> newSingleBoxHist;
         std::deque<std::vector<Eigen::Vector3d>> newSinglePcHist; 
@@ -2183,19 +2249,20 @@ namespace onboardDetector{
 
         for (int i=0 ; i<numObjs ; i++){
             onboardDetector::box3D newEstimatedBBox; // from kalman filter
+            const auto& currDetectedBBox = this->filteredBBoxes_[i];
 
             // inheret history. push history one by one
             if (bestMatch[i]>=0){
                 boxHistTemp.push_back(this->boxHist_[bestMatch[i]]);
                 pcHistTemp.push_back(this->pcHist_[bestMatch[i]]);
                 pcCenterHistTemp.push_back(this->pcCenterHist_[bestMatch[i]]);
+                measurementHistTemp.push_back(this->measurementHist_[bestMatch[i]]);
                 filtersTemp.push_back(this->filters_[bestMatch[i]]);
 
                 // kalman filter to get new state estimation
-                onboardDetector::box3D currDetectedBBox = this->filteredBBoxes_[i];
-
                 Eigen::MatrixXd Z;
                 this->getKalmanObservationAcc(currDetectedBBox, bestMatch[i], Z);
+                filtersTemp.back().setA(accelerationTransition(this->trackingStep_));
                 filtersTemp.back().estimate(Z, MatrixXd::Zero(6,1));
                 
                 
@@ -2218,9 +2285,9 @@ namespace onboardDetector{
                 boxHistTemp.push_back(newSingleBoxHist);
                 pcHistTemp.push_back(newSinglePcHist);
                 pcCenterHistTemp.push_back(newSinglePcCenterHist);
+                measurementHistTemp.emplace_back();
 
                 // create new kalman filter for this object
-                onboardDetector::box3D currDetectedBBox = this->filteredBBoxes_[i];
                 MatrixXd states, A, B, H, P, Q, R;    
                 this->kalmanFilterMatrixAcc(currDetectedBBox, states, A, B, H, P, Q, R);
                 
@@ -2235,12 +2302,15 @@ namespace onboardDetector{
                 boxHistTemp[i].pop_back();
                 pcHistTemp[i].pop_back();
                 pcCenterHistTemp[i].pop_back();
+                measurementHistTemp[i].pop_back();
             }
 
             // push new data into history
             boxHistTemp[i].push_front(newEstimatedBBox); 
             pcHistTemp[i].push_front(this->filteredPcClusters_[i]);
             pcCenterHistTemp[i].push_front(this->filteredPcClusterCenters_[i]);
+            measurementHistTemp[i].push_front({this->detectionHeader_.stamp,
+                                               {currDetectedBBox.x, currDetectedBBox.y}});
 
             // update new tracked bounding boxes
             trackedBBoxesTemp.push_back(newEstimatedBBox);
@@ -2269,35 +2339,11 @@ namespace onboardDetector{
         this->boxHist_ = boxHistTemp;
         this->pcHist_ = pcHistTemp;
         this->pcCenterHist_ = pcCenterHistTemp;
+        this->measurementHist_ = std::move(measurementHistTemp);
         this->filters_ = filtersTemp;
 
         // update tracked bounding boxes
         this->trackedBBoxes_=  trackedBBoxesTemp;
-    }
-
-    void dynamicDetector::kalmanFilterMatrixVel(const onboardDetector::box3D& currDetectedBBox, MatrixXd& states, MatrixXd& A, MatrixXd& B, MatrixXd& H, MatrixXd& P, MatrixXd& Q, MatrixXd& R){
-        states.resize(4,1);
-        states(0) = currDetectedBBox.x;
-        states(1) = currDetectedBBox.y;
-        // init vel and acc to zeros
-        states(2) = 0.;
-        states(3) = 0.;
-
-        MatrixXd ATemp;
-        ATemp.resize(4, 4);
-        ATemp <<  0, 0, 1, 0,
-                  0, 0, 0, 1,
-                  0, 0, 0, 0,
-                  0 ,0, 0, 0;
-        A = MatrixXd::Identity(4,4) + this->dt_*ATemp;
-        B = MatrixXd::Zero(4, 4);
-        H = MatrixXd::Identity(4, 4);
-        P = MatrixXd::Identity(4, 4) * this->eP_;
-        Q = MatrixXd::Identity(4, 4);
-        Q(0,0) *= this->eQPos_; Q(1,1) *= this->eQPos_; Q(2,2) *= this->eQVel_; Q(3,3) *= this->eQVel_; 
-        R = MatrixXd::Identity(4, 4);
-        R(0,0) *= this->eRPos_; R(1,1) *= this->eRPos_; R(2,2) *= this->eRVel_; R(3,3) *= this->eRVel_;
-
     }
 
     void dynamicDetector::kalmanFilterMatrixAcc(const onboardDetector::box3D& currDetectedBBox, MatrixXd& states, MatrixXd& A, MatrixXd& B, MatrixXd& H, MatrixXd& P, MatrixXd& Q, MatrixXd& R){
@@ -2310,16 +2356,7 @@ namespace onboardDetector{
         states(4) = 0.;
         states(5) = 0.;
 
-        MatrixXd ATemp;
-        ATemp.resize(6, 6);
-
-        ATemp <<  1, 0, this->dt_, 0, 0.5*pow(this->dt_, 2), 0,
-                  0, 1, 0, this->dt_, 0, 0.5*pow(this->dt_, 2),
-                  0, 0, 1, 0, this->dt_, 0,
-                  0 ,0, 0, 1, 0, this->dt_,
-                  0, 0, 0, 0, 1, 0,
-                  0, 0, 0, 0, 0, 1;
-        A = ATemp;
+        A = accelerationTransition(this->trackingStep_);
         B = MatrixXd::Zero(6, 6);
         H = MatrixXd::Identity(6, 6);
         P = MatrixXd::Identity(6, 6) * this->eP_;
@@ -2329,40 +2366,30 @@ namespace onboardDetector{
         R(0,0) *= this->eRPos_; R(1,1) *= this->eRPos_; R(2,2) *= this->eRVel_; R(3,3) *= this->eRVel_; R(4,4) *= this->eRAcc_; R(5,5) *= this->eRAcc_;
     }
 
-    void dynamicDetector::getKalmanObservationVel(const onboardDetector::box3D& currDetectedBBox, int bestMatchIdx, MatrixXd& Z){
-        Z.resize(4,1);
-        Z(0) = currDetectedBBox.x; 
-        Z(1) = currDetectedBBox.y;
-
-        // use previous k frame for velocity estimation
-        int k = this->kfAvgFrames_;
-        int historySize = this->boxHist_[bestMatchIdx].size();
-        if (historySize < k){
-            k = historySize;
-        }
-        onboardDetector::box3D prevMatchBBox = this->boxHist_[bestMatchIdx][k-1];
-
-        Z(2) = (currDetectedBBox.x-prevMatchBBox.x)/(this->dt_*k);
-        Z(3) = (currDetectedBBox.y-prevMatchBBox.y)/(this->dt_*k);
-    }
-
     void dynamicDetector::getKalmanObservationAcc(const onboardDetector::box3D& currDetectedBBox, int bestMatchIdx, MatrixXd& Z){
         Z.resize(6, 1);
         Z(0) = currDetectedBBox.x;
         Z(1) = currDetectedBBox.y;
 
-        // use previous k frame for velocity estimation
-        int k = this->kfAvgFrames_;
-        int historySize = this->boxHist_[bestMatchIdx].size();
-        if (historySize < k){
-            k = historySize;
+        const auto& measurements = this->measurementHist_[bestMatchIdx];
+        const size_t k = std::min(measurements.size(), static_cast<size_t>(std::max(1, this->kfAvgFrames_)));
+        const auto& previous = measurements[k - 1];
+        const double elapsed = (this->detectionHeader_.stamp - previous.stamp).toSec();
+        const Eigen::Vector2d current(currDetectedBBox.x, currDetectedBBox.y);
+        Z.block<2, 1>(2, 0) = (current - previous.center) / elapsed;
+        Z.block<2, 1>(4, 0).setZero();
+        if (measurements.size() >= 2) {
+            const size_t oldIndex = std::max(size_t{2}, k) - 1;
+            const auto& oldest = measurements[oldIndex];
+            const auto& middle = measurements[oldIndex / 2];
+            const Eigen::Vector2d firstVelocity =
+                (middle.center - oldest.center) / (middle.stamp - oldest.stamp).toSec();
+            const Eigen::Vector2d secondVelocity =
+                (current - middle.center) / (this->detectionHeader_.stamp - middle.stamp).toSec();
+            // The two mean velocities are centered half of the full interval apart.
+            const double accelerationSpan = (this->detectionHeader_.stamp - oldest.stamp).toSec();
+            Z.block<2, 1>(4, 0) = 2.0 * (secondVelocity - firstVelocity) / accelerationSpan;
         }
-        onboardDetector::box3D prevMatchBBox = this->boxHist_[bestMatchIdx][k-1];
-
-        Z(2) = (currDetectedBBox.x - prevMatchBBox.x)/(this->dt_*k);
-        Z(3) = (currDetectedBBox.y - prevMatchBBox.y)/(this->dt_*k);
-        Z(4) = (Z(2) - prevMatchBBox.Vx)/(this->dt_*k);
-        Z(5) = (Z(3) - prevMatchBBox.Vy)/(this->dt_*k);
     }
  
     void dynamicDetector::getDynamicPc(std::vector<Eigen::Vector3d>& dynamicPc){
@@ -2553,35 +2580,62 @@ namespace onboardDetector{
     }
 
     void dynamicDetector::publishDynamicObstacles(){
-        // 发布动态障碍物信息给规划器使用
+        const auto& header = this->classificationHeader_;
+        if (header.stamp <= this->publishedStamp_ ||
+            !this->observationFresh(header.stamp, ros::Time::now())) return;
+
+        // Match Planner 3's limit on the number of boxes in one observation.
+        constexpr size_t maxPublishedObstacles = 5;
+        const auto& boxes = this->dynamicBBoxes_;
+        const size_t count = std::min(boxes.size(), maxPublishedObstacles);
+        std::vector<std::pair<double, size_t>> rankedObstacles;
+        if (boxes.size() > count) {
+            rankedObstacles.reserve(boxes.size());
+            for (size_t i = 0; i < boxes.size(); ++i) {
+                const double distance = std::hypot(boxes[i].x - this->position_.x(),
+                                                   boxes[i].y - this->position_.y());
+                rankedObstacles.emplace_back(
+                    std::isfinite(distance) ? distance : std::numeric_limits<double>::infinity(), i);
+            }
+            std::partial_sort(rankedObstacles.begin(), rankedObstacles.begin() + count,
+                              rankedObstacles.end());
+        }
+
         onboard_detector::DynamicObstacles msg;
-        msg.header.stamp = ros::Time::now();
-        msg.header.frame_id = "map";
-        msg.num = this->dynamicBBoxes_.size();
-        
-        for (size_t i = 0; i < this->dynamicBBoxes_.size(); ++i) {
+        msg.header = header;
+        msg.num = count;
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& box = boxes[rankedObstacles.empty() ? i : rankedObstacles[i].second];
             geometry_msgs::Vector3 pos, vel, size;
             
             // 位置（中心坐标）
-            pos.x = this->dynamicBBoxes_[i].x;
-            pos.y = this->dynamicBBoxes_[i].y;
-            pos.z = this->dynamicBBoxes_[i].z;
+            pos.x = box.x;
+            pos.y = box.y;
+            pos.z = box.z;
             msg.position.push_back(pos);
             
             // 速度
-            vel.x = this->dynamicBBoxes_[i].Vx;
-            vel.y = this->dynamicBBoxes_[i].Vy;
+            vel.x = box.Vx;
+            vel.y = box.Vy;
             vel.z = 0.0;  // 通常z方向速度为0
             msg.velocity.push_back(vel);
             
             // 尺寸（完整尺寸）
-            size.x = this->dynamicBBoxes_[i].x_width;//深
-            size.y = this->dynamicBBoxes_[i].y_width;//宽
-            size.z = this->dynamicBBoxes_[i].z_width;//高
+            size.x = box.x_width;  // 深
+            size.y = box.y_width;  // 宽
+            size.z = box.z_width;  // 高
+            if (std::isfinite(size.x) && std::isfinite(size.y) && std::isfinite(size.z) &&
+                size.x >= 0.0 && size.y >= 0.0 && size.z >= 0.0) {
+                size.x = std::max(size.x, this->minPublishedBoxExtent_);
+                size.y = std::max(size.y, this->minPublishedBoxExtent_);
+                size.z = std::max(size.z, this->minPublishedBoxExtent_);
+            }
             msg.size.push_back(size);
         }
         
         this->dynObstaclesPub_.publish(msg);
+        this->publishedStamp_ = header.stamp;
     }
 
     void dynamicDetector::publishLidarClusters(){

@@ -22,6 +22,8 @@ namespace onboardDetector{
 
     void lidarDetector::lidarDBSCAN(){
         if(!cloud_ || cloud_->empty()){
+            this->clusters_.clear();
+            this->bboxes_.clear();
             return;
         }
         
