@@ -4,7 +4,44 @@ This note records the current LV-DOT integration state for the smart cane
 navigation stack. It focuses on the planner-facing interface, sensor-topic
 assumptions, and remaining perception-side caveats.
 
-## Core Flow
+## Guided fusion (default)
+
+Run `roslaunch onboard_detector run_detector.launch` to use guided fusion and
+short-term person confirmation. Use `semantic_memory:=false` for fusion alone,
+or `guided_fusion:=false` to compare with the legacy pipeline below. Disabling
+the launched YOLO node, either geometry branch, or YOLO filtering also selects
+the legacy path. The startup log reports the effective mode.
+
+The implementation lives in [guidedFusion.cpp](onboard_detector/include/onboard_detector/guidedFusion.cpp).
+The detector timer checks freshness and pairing before calling the following methods.
+
+1. `locatePerson` maps a person box into the depth image, finds the dominant
+   30 cm band in the torso region, and uses its median as the foreground
+   depth. World-axis 2nd and 98th percentiles bound the foreground points.
+2. `fusePeople` requires vertical overlap and mutual nearest horizontal
+   neighbours within 35 cm, with an 8 cm margin on both sides. A matched
+   box keeps the LiDAR footprint and combines the height ranges. Independent
+   visual observations survive when no close height-compatible laser box exists.
+   Ambiguity leaves the laser tracks without a transferred label.
+3. The existing tracker and classifier run on these observations.
+   `extendConfirmations` fills spare publication slots for nearby, size-compatible
+   tracks with continuous, unambiguous LiDAR support. Confirmation requires two
+   distinct image stamps within `max_yolo_skew`. It expires after 1.5 s without
+   visual confirmation, on frame change, or after a tracking gap over 180 ms.
+   Inferred labels never refresh the history.
+
+The projection assumes rectified images sharing an optical centre and orientation.
+Different configured camera transforms trigger a warning and legacy fusion.
+Matching configuration values alone do not establish physical alignment. Verify
+registration on hardware before use. Missing fresh YOLO boxes leave laser
+observations available, but missing depth frames still block dual-sensor updates.
+
+Regression coverage includes synthetic association and confirmation cases in
+`onboard_detector/test/test_dynamic_detector.cpp`. Offline comparison used
+1,892 cached demo observations with precomputed person boxes and demo calibration.
+Matching prior replay output tests the port, not detection accuracy or live timing.
+
+## Legacy core flow
 
 ```mermaid
 flowchart TD
@@ -122,6 +159,8 @@ enable_yolo_filtering: true
 
 ```text
 enable_yolo
+guided_fusion
+semantic_memory
 yolo_detection_rate
 color_image_topic
 publish_yolo_visualization

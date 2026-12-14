@@ -4,6 +4,51 @@
 
 namespace onboardDetector {
 struct DynamicDetectorTestAccess {
+    static std::vector<box3D> fuse(std::vector<box3D> boxes, bool validDepth = true, int people = 1) {
+        dynamicDetector d;
+        const auto now = ros::Time::now();
+        sourceFrames(d, now, now);
+        d.enableYoloFiltering_ = true;
+        d.yoloDetectionResults_.header.stamp = now;
+        vision_msgs::Detection2D person;
+        person.bbox.center.x = person.bbox.center.y = 32;
+        person.bbox.size_x = person.bbox.size_y = 48;
+        d.yoloDetectionResults_.detections.assign(people, person);
+        d.cx_ = d.cy_ = d.cxC_ = d.cyC_ = 31;
+        d.fx_ = d.fy_ = d.fxC_ = d.fyC_ = 100;
+        d.depthScale_ = 1000;
+        d.depthImage_ = cv::Mat(64, 64, CV_16UC1, cv::Scalar(validDepth ? 2000 : 0));
+        d.depthImage_.row(8).setTo(4500);  // background behind torso
+        d.positionDepth_.setZero();
+        d.orientationDepth_ << 0, 0, 1, -1, 0, 0, 0, -1, 0;
+        d.lidarBBoxes_ = boxes;
+        d.lidarClusters_.resize(boxes.size());
+        for (auto& cluster : d.lidarClusters_) cluster.points->push_back(pcl::PointXYZ(2, 0, 0));
+        d.fusePeople();
+        EXPECT_EQ(d.filteredBBoxes_.size(), d.filteredPcClusters_.size());
+        EXPECT_EQ(d.filteredBBoxes_.size(), d.filteredPcClusterCenters_.size());
+        EXPECT_EQ(d.filteredBBoxes_.size(), d.filteredPcClusterStds_.size());
+        return d.filteredBBoxes_;
+    }
+
+    static size_t remember(dynamicDetector& d, double t, double image, bool supported = true) {
+        d.position_.setZero();
+        d.constrainSize_ = false;
+        d.classificationHeader_ = d.trackingHeader_;
+        d.trackingHeader_.stamp.fromSec(t);
+        d.trackingHeader_.frame_id = "map";
+        d.yoloDetectionResults_.header.stamp.fromSec(image);
+        box3D b{};
+        b.x = 1.0;
+        b.is_human = image > 0;
+        d.boxHist_ = {{b}};
+        d.lidarBBoxes_.assign(supported ? 1 : 0, b);
+        d.dynamicBBoxes_.clear();
+        d.extendConfirmations();
+        EXPECT_EQ(b.is_human, d.boxHist_.front().front().is_human);
+        return d.dynamicBBoxes_.size();
+    }
+
     static void configure(dynamicDetector& detector) {
         detector.featureWeights_ = Eigen::VectorXd::Ones(9);
         detector.position_.setZero();
@@ -163,6 +208,57 @@ struct DynamicDetectorTestAccess {
         return detector.projPoints_;
     }
 };
+
+TEST(GuidedFusion, TorsoForegroundAndIndependentVision) {
+    const auto boxes = DynamicDetectorTestAccess::fuse({});
+    ASSERT_EQ(1u, boxes.size());
+    EXPECT_TRUE(boxes[0].is_human);
+    EXPECT_NEAR(2.0, boxes[0].x, 1e-6);
+    EXPECT_NEAR(0.0, boxes[0].x_width, 1e-6);
+    EXPECT_TRUE(DynamicDetectorTestAccess::fuse({}, false).empty());
+}
+
+TEST(GuidedFusion, RequiresHeightOverlapAndMutualSeparation) {
+    box3D laser{};
+    laser.x = 2.1;
+    laser.x_width = laser.y_width = laser.z_width = 0.2;
+    const auto fused = DynamicDetectorTestAccess::fuse({laser});
+    ASSERT_EQ(1u, fused.size());
+    EXPECT_TRUE(fused[0].is_human);
+    EXPECT_EQ(laser.x, fused[0].x);
+    EXPECT_EQ(laser.x_width, fused[0].x_width);
+    EXPECT_GT(fused[0].z_width, laser.z_width);
+    auto other = laser;
+    other.x += 0.03;
+    const auto ambiguous = DynamicDetectorTestAccess::fuse({laser, other});
+    ASSERT_EQ(2u, ambiguous.size());
+    EXPECT_FALSE(ambiguous[0].is_human);
+    EXPECT_FALSE(ambiguous[1].is_human);
+    const auto duplicate = DynamicDetectorTestAccess::fuse({laser}, true, 2);
+    ASSERT_EQ(1u, duplicate.size());
+    EXPECT_FALSE(duplicate[0].is_human);
+    laser.z = 3.0;
+    const auto separate = DynamicDetectorTestAccess::fuse({laser});
+    ASSERT_EQ(2u, separate.size());
+    EXPECT_FALSE(separate[0].is_human);
+    EXPECT_TRUE(separate[1].is_human);
+}
+
+TEST(GuidedFusion, RequiresDistinctImagesAndContinuousLaserSupport) {
+    dynamicDetector d;
+    using Access = DynamicDetectorTestAccess;
+    Access::remember(d, 10.0, 10.0);
+    Access::remember(d, 10.1, 10.0);
+    EXPECT_EQ(0u, Access::remember(d, 10.2, 0));
+    Access::remember(d, 10.3, 10.3);
+    Access::remember(d, 10.4, 10.4);
+    EXPECT_EQ(1u, Access::remember(d, 10.5, 0));
+    EXPECT_EQ(0u, Access::remember(d, 10.6, 0, false));
+    EXPECT_EQ(0u, Access::remember(d, 10.7, 0));
+    Access::remember(d, 10.8, 10.8);
+    Access::remember(d, 10.9, 10.9);
+    EXPECT_EQ(0u, Access::remember(d, 11.3, 0));
+}
 
 TEST(DynamicDetectorTracking, RepeatedStampPreservesHistoryButObservedEmptyFrameClearsIt) {
     dynamicDetector detector;

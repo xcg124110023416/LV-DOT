@@ -130,6 +130,7 @@ include_directories(
 ## Declare a C++ library
 add_library(${PROJECT_NAME}
    include/${PROJECT_NAME}/dynamicDetector.cpp
+   include/${PROJECT_NAME}/guidedFusion.cpp
    include/${PROJECT_NAME}/uvDetector.cpp
    include/${PROJECT_NAME}/dbscan.cpp
    include/${PROJECT_NAME}/kalmanFilter.cpp

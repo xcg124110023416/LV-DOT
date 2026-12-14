@@ -111,11 +111,11 @@ namespace onboardDetector{
 
         // depth intrinsics
         std::vector<double> depthIntrinsics (4);
-        if (not this->nh_.getParam(this->ns_ + "/depth_intrinsics", depthIntrinsics)){
-            cout << this->hint_ << ": Please check camera intrinsics!" << endl;
-            exit(0);
-        }
-        else{
+        if (!nh_.getParam(ns_ + "/depth_intrinsics", depthIntrinsics) || depthIntrinsics.size() != 4 ||
+            !std::all_of(depthIntrinsics.begin(), depthIntrinsics.end(), [](double v) { return std::isfinite(v); }) ||
+            depthIntrinsics[0] <= 0 || depthIntrinsics[1] <= 0) {
+            throw std::invalid_argument("Invalid depth camera intrinsics");
+        } else {
             this->fx_ = depthIntrinsics[0];
             this->fy_ = depthIntrinsics[1];
             this->cx_ = depthIntrinsics[2];
@@ -125,11 +125,11 @@ namespace onboardDetector{
 
         // color intrinsics
         std::vector<double> colorIntrinsics (4);
-        if (not this->nh_.getParam(this->ns_ + "/color_intrinsics", colorIntrinsics)){
-            cout << this->hint_ << ": Please check camera intrinsics!" << endl;
-            exit(0);
-        }
-        else{
+        if (!nh_.getParam(ns_ + "/color_intrinsics", colorIntrinsics) || colorIntrinsics.size() != 4 ||
+            !std::all_of(colorIntrinsics.begin(), colorIntrinsics.end(), [](double v) { return std::isfinite(v); }) ||
+            colorIntrinsics[0] <= 0 || colorIntrinsics[1] <= 0) {
+            throw std::invalid_argument("Invalid color camera intrinsics");
+        } else {
             this->fxC_ = colorIntrinsics[0];
             this->fyC_ = colorIntrinsics[1];
             this->cxC_ = colorIntrinsics[2];
@@ -213,31 +213,17 @@ namespace onboardDetector{
         // ------------------------------------------------------------------------------------
 
 
-        // transform matrix: body to camera depth
-        std::vector<double> body2CamDepthVec (16);
-        if (not this->nh_.getParam(this->ns_ + "/body_to_camera_depth", body2CamDepthVec)){
-            ROS_ERROR("[dynamicDetector]: Please check body to camera matrix!");
-        }
-        else{
-            for (int i=0; i<4; ++i){
-                for (int j=0; j<4; ++j){
-                    this->body2CamDepth_(i, j) = body2CamDepthVec[i * 4 + j];
-                }
-            }
-        }
-        
-        // transform matrix: body to camera color
-        std::vector<double> body2CamColorVec (16);
-        if (not this->nh_.getParam(this->ns_ + "/body_to_camera_color", body2CamColorVec)){
-            ROS_ERROR("[dynamicDetector]: Please check body to camera color matrix!");
-        }
-        else{
-            for (int i=0; i<4; ++i){
-                for (int j=0; j<4; ++j){
-                    this->body2CamColor_(i, j) = body2CamColorVec[i * 4 + j];
-                }
-            }
-        }
+        if (!std::isfinite(depthScale_) || depthScale_ <= 0)
+            throw std::invalid_argument("Invalid depth scale");
+        auto cameraTransform = [this](const std::string& key, Eigen::Matrix4d& matrix) {
+            std::vector<double> values;
+            if (!nh_.getParam(ns_ + "/" + key, values) || values.size() != 16)
+                throw std::invalid_argument("Expected a 4x4 matrix for " + key);
+            matrix = Eigen::Map<const Eigen::Matrix<double, 4, 4, Eigen::RowMajor>>(values.data());
+            if (!matrix.allFinite()) throw std::invalid_argument("Nonfinite " + key);
+        };
+        cameraTransform("body_to_camera_depth", body2CamDepth_);
+        cameraTransform("body_to_camera_color", body2CamColor_);
 
         this->nh_.param<std::string>(this->ns_ + "/lidar_input_frame", this->lidarInputFrame_, "body");
         if (this->lidarInputFrame_ != "body" && this->lidarInputFrame_ != "lidar") {
@@ -289,6 +275,15 @@ namespace onboardDetector{
             std::cout << this->hint_ << ": No debug visualization switch found. Use default: false." << std::endl;
         }
 
+        this->nh_.param(this->ns_ + "/guided_fusion", guidedFusion_, true);
+        this->nh_.param(this->ns_ + "/semantic_memory", semanticMemory_, true);
+        guidedFusion_ = guidedFusion_ && enableDepthDetection_ && enableLidarDetection_ && enableYoloFiltering_;
+        if (guidedFusion_ && (body2CamDepth_ - body2CamColor_).norm() > 1e-5) {
+            ROS_WARN("Guided fusion requires aligned RGB-D optical frames. Using legacy fusion.");
+            guidedFusion_ = false;
+        }
+        ROS_INFO_STREAM("LV-DOT fusion: " << (guidedFusion_ ? "guided" : "legacy")
+                        << ", semantic memory: " << (guidedFusion_ && semanticMemory_));
         auto rateToDt = [this](const std::string& paramName, double defaultRate){
             double rate;
             if (not this->nh_.getParam(this->ns_ + "/" + paramName, rate)){
@@ -1161,13 +1156,17 @@ namespace onboardDetector{
     void dynamicDetector::detectionCB(const ros::TimerEvent&){
         std_msgs::Header header;
         if (!this->selectDetectionHeader(ros::Time::now(), header)) return;
-        if (this->enableDepthDetection_) {
-            this->dbscanDetect();
-            this->uvDetect();
-            this->usedDepthStamp_ = this->depthHeader_.stamp;
+        if (guidedFusion_) {
+            fusePeople();
+        } else {
+            if (enableDepthDetection_) {
+                dbscanDetect();
+                uvDetect();
+            }
+            filterLVBBoxes();
         }
-        if (this->enableLidarDetection_) this->usedLidarStamp_ = this->lidarDetectionHeader_.stamp;
-        this->filterLVBBoxes();
+        if (enableDepthDetection_) usedDepthStamp_ = depthHeader_.stamp;
+        if (enableLidarDetection_) usedLidarStamp_ = lidarDetectionHeader_.stamp;
         this->detectionHeader_ = header;
         this->updateTracks();
         this->classifyTracks();
@@ -1309,29 +1308,11 @@ namespace onboardDetector{
             }
         }
 
-        // filter the dynamic obstacles based on the target sizes
-        if (this->constrainSize_){
-            std::vector<onboardDetector::box3D> dynamicBBoxesBeforeConstrain = dynamicBBoxesTemp;
-            dynamicBBoxesTemp.clear();
-
-            for (onboardDetector::box3D ob : dynamicBBoxesBeforeConstrain){
-                bool findMatch = false;
-                for (Eigen::Vector3d targetSize : this->targetObjectSize_){
-                    double xdiff = std::abs(ob.x_width - targetSize(0));
-                    double ydiff = std::abs(ob.y_width - targetSize(1));
-                    double zdiff = std::abs(ob.z_width - targetSize(2)); 
-                    if (xdiff < 0.8 and ydiff < 0.8 and zdiff < 1.0){
-                        findMatch = true;
-                    }
-                }
-
-                if (findMatch){
-                    dynamicBBoxesTemp.push_back(ob);
-                }
-            }
+        dynamicBBoxes_.clear();
+        for (const auto& box : dynamicBBoxesTemp) {
+            if (matchesTargetSize(box)) dynamicBBoxes_.push_back(box);
         }
-
-        this->dynamicBBoxes_ = dynamicBBoxesTemp;
+        if (guidedFusion_ && semanticMemory_) extendConfirmations();
         this->classificationHeader_ = this->trackingHeader_;
     }
 
@@ -2579,13 +2560,24 @@ namespace onboardDetector{
         this->velVisPub_.publish(velVisMsg);
     }
 
+    constexpr size_t dynamicDetector::maxPublishedObstacles;
+
+    bool dynamicDetector::matchesTargetSize(const box3D& box) const {
+        if (!constrainSize_) return true;
+        for (const auto& size : targetObjectSize_) {
+            if (std::abs(box.x_width - size.x()) < 0.8 && std::abs(box.y_width - size.y()) < 0.8 &&
+                std::abs(box.z_width - size.z()) < 1.0) return true;
+        }
+        return false;
+    }
+
     void dynamicDetector::publishDynamicObstacles(){
         const auto& header = this->classificationHeader_;
         if (header.stamp <= this->publishedStamp_ ||
             !this->observationFresh(header.stamp, ros::Time::now())) return;
 
         // Match Planner 3's limit on the number of boxes in one observation.
-        constexpr size_t maxPublishedObstacles = 5;
+
         const auto& boxes = this->dynamicBBoxes_;
         const size_t count = std::min(boxes.size(), maxPublishedObstacles);
         std::vector<std::pair<double, size_t>> rankedObstacles;

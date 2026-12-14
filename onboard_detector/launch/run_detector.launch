@@ -1,10 +1,14 @@
 <launch>
 	<arg name="enable_yolo" default="true" />
+	<arg name="guided_fusion" default="true" />
+	<arg name="semantic_memory" default="true" />
 	<arg name="yolo_detection_rate" default="5.0" />
 	<arg name="color_image_topic" default="/camera/color/image_raw" />
 	<arg name="publish_yolo_visualization" default="false" />
 
 	<rosparam file="$(find onboard_detector)/cfg/detector_param.yaml" ns="/onboard_detector" />
+	<param name="/onboard_detector/guided_fusion" type="bool" value="$(eval arg('guided_fusion') and arg('enable_yolo'))" />
+	<param name="/onboard_detector/semantic_memory" type="bool" value="$(arg semantic_memory)" />
 	<node pkg="onboard_detector" type="detector_node" name="detector_node" output="screen" />
     <!-- <node pkg="onboard_detector" type="yolo_detector_node.py" name="yolo_detector_node" output="screen" /> -->
     <!-- TO run yolo v11: pip install ultralytics -->

@@ -89,6 +89,24 @@ namespace onboardDetector{
         std::shared_ptr<onboardDetector::DBSCAN> dbCluster_;
         std::shared_ptr<onboardDetector::lidarDetector> lidarDetector_;
 
+        // Guided fusion keeps inferred labels separate from the track history.
+        struct PersonObservation {
+            box3D box{};
+            std::vector<Eigen::Vector3d> points;
+        };
+        struct Confirmation {
+            double x, y, vx, vy, last;
+            int hits;
+        };
+        std::vector<Confirmation> confirmations_;
+        bool guidedFusion_ = false;
+        bool semanticMemory_ = false;
+        bool locatePerson(const vision_msgs::Detection2D&, PersonObservation&) const;
+        void fusePeople();
+        void extendConfirmations();
+        bool matchesTargetSize(const box3D&) const;
+        static constexpr size_t maxPublishedObstacles = 5;
+
         // SENSOR INFO
         // CAMERA DEPTH
         double fx_, fy_, cx_, cy_; // depth camera intrinsics
